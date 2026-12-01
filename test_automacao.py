@@ -54,6 +54,8 @@ from salesforce import (
     _matching_work_order_result,
     _no_work_order_results_visible,
     _processar_nota,
+    _aguardar_status_wfm,
+    _status_compromisso_relacionado,
     _select_and_download_modal_images,
     _visible_search_button,
     _visible_search_box,
@@ -72,6 +74,7 @@ from whatsapp import (
     _click_attachment_button,
     _click_media_menu_item,
     _document_message_states,
+    _document_send_timeout,
     _media_caption_box,
     _media_dialog,
     _media_message_states,
@@ -420,6 +423,55 @@ class StatusComparisonTests(unittest.TestCase):
 
         self.assertEqual(status, "Concluído")
 
+    def test_reads_status_from_related_service_appointment_card(self):
+        driver = Mock()
+        driver.execute_script.return_value = (
+            "SA-6888167\n"
+            "Registro pai:\n"
+            "05522448\n"
+            "Status:\n"
+            "Cancelado\n"
+            "Início da janela de c..."
+        )
+
+        status = _status_compromisso_relacionado(
+            driver,
+            "https://example.lightning.force.com/lightning/r/"
+            "08pRo000000000001/view",
+        )
+
+        self.assertEqual(status, "Cancelado")
+        script, appointment_id = driver.execute_script.call_args.args
+        self.assertIn("compromissos de serviços", script)
+        self.assertIn("appointmentLinksIn", script)
+        self.assertEqual(appointment_id, "08pRo000000000001")
+
+    def test_reads_status_field_from_open_shadow_dom(self):
+        driver = Mock()
+        driver.find_elements.return_value = []
+        driver.execute_script.return_value = "Incompleto"
+
+        status = _ler_valor_campo(driver, "Status")
+
+        self.assertEqual(status, "Incompleto")
+        self.assertIn("element.shadowRoot", driver.execute_script.call_args.args[0])
+
+    def test_waits_for_status_field_to_load_after_opening_record(self):
+        driver = Mock()
+        wait = Mock()
+        with (
+            patch(
+                "salesforce._ler_status_wfm",
+                side_effect=["", "Incompleto"],
+            ),
+            patch("salesforce.WebDriverWait", return_value=wait) as wait_factory,
+        ):
+            result = _aguardar_status_wfm(driver)
+
+        self.assertEqual(result, "Incompleto")
+        wait_factory.assert_called_once_with(driver, 5)
+        wait.until.assert_called_once()
+
 
 class ReportTests(unittest.TestCase):
     def test_packaged_data_directory_uses_windows_localized_documents_folder(self):
@@ -466,8 +518,8 @@ class ReportTests(unittest.TestCase):
     def test_selects_notes_not_yet_successfully_processed(self):
         notes = ["123", "456", "789", "012", "345"]
         existing_rows = {
-            "123": {"status": "Concluída"},
-            "456": {"status": "Sem imagens"},
+            "123": {"status": "Concluída", "status_wfm": "Incompleto"},
+            "456": {"status": "Sem imagens", "status_wfm": "Incompleto"},
             "789": {"status": "Erro"},
             "012": {"status": "Pendente"},
             "345": {"status": "Parcial"},
@@ -477,6 +529,101 @@ class ReportTests(unittest.TestCase):
             select_notes_to_process(notes, existing_rows, 2),
             ["789", "012"],
         )
+
+    def test_selects_completed_notes_missing_wfm_status_for_refresh(self):
+        notes = ["123", "456", "789", "012"]
+        existing_rows = {
+            "123": {"status": "Concluída", "status_wfm": ""},
+            "456": {"status": "Sem imagens", "status_wfm": ""},
+            "789": {"status": "Concluída", "status_wfm": "Incompleto"},
+            "012": {"status": "Pendente"},
+        }
+
+        self.assertEqual(
+            select_notes_to_process(notes, existing_rows, 3),
+            ["012", "123", "456"],
+        )
+
+    def test_status_refresh_preserves_download_results_and_updates_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workbook_path = root / "notas.xlsx"
+            workbook = Workbook()
+            sheet = workbook.active
+            sheet.title = "Notas sem evidência"
+            sheet.append(
+                [
+                    "Nota",
+                    "Texto code ação",
+                    "Código de ação",
+                    "Data encermto.",
+                    "CenTrab respon.",
+                    "UTD",
+                    "Status usuário",
+                ]
+            )
+            sheet.append([123, "texto", "acao", "01/11/2026", "centro", "UTD", "VRNE"])
+            workbook.save(workbook_path)
+            workbook.close()
+
+            output_dir = root / "Respostas"
+            report_path = output_dir / automacao.REPORT_NAME
+            write_report(
+                report_path,
+                ["123"],
+                {
+                    "123": {
+                        "status": "Concluída",
+                        "status_wfm": "",
+                        "comparacao_status": "Nao identificado",
+                        "motivo_nao_conclusao": "Motivo existente",
+                        "arquivos_baixados": "123_foto.jpg",
+                    }
+                },
+            )
+
+            def refresh_status(
+                notes,
+                _salesforce_url,
+                _output_dir,
+                _profile_dir,
+                on_result,
+                output_fn,
+                status_only_notes=None,
+            ):
+                self.assertEqual(notes, ["123"])
+                self.assertEqual(status_only_notes, {"123": "Concluída"})
+                self.assertIsNotNone(output_fn)
+                result = ResultadoNota(
+                    nota="123",
+                    status="Concluída",
+                    status_wfm="Incompleto",
+                )
+                on_result(result)
+                return [result]
+
+            with patch("salesforce.consultar_notas", side_effect=refresh_status):
+                result = automacao.main(
+                    [
+                        "--planilha",
+                        str(workbook_path),
+                        "--saida",
+                        str(output_dir),
+                        "--consultar-salesforce",
+                    ],
+                    output_fn=lambda _message: None,
+                )
+
+            rows = read_existing_report(report_path)
+            self.assertEqual(result, 0)
+            self.assertEqual(rows["123"]["status"], "Concluída")
+            self.assertEqual(rows["123"]["status_wfm"], "Incompleto")
+            self.assertEqual(rows["123"]["comparacao_status"], "Confere")
+            self.assertEqual(
+                rows["123"]["motivo_nao_conclusao"],
+                "Motivo existente",
+            )
+            self.assertEqual(rows["123"]["arquivos_baixados"], "123_foto.jpg")
 
     def test_prepare_report_appends_new_notes_and_preserves_removed_notes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -521,8 +668,8 @@ class ReportTests(unittest.TestCase):
     def test_selects_next_pending_notes_after_completed_notes(self):
         notes = ["123", "456", "789"]
         existing_rows = {
-            "123": {"status": "Concluída"},
-            "456": {"status": "Sem imagens"},
+            "123": {"status": "Concluída", "status_wfm": "Incompleto"},
+            "456": {"status": "Sem imagens", "status_wfm": "Incompleto"},
             "789": {"status": "Pendente"},
         }
 
@@ -1319,11 +1466,12 @@ class WhatsAppDeliveryTests(unittest.TestCase):
         self.assertIn("msg-(?:dbl)?check", script)
         self.assertIn("[aria-label]", script)
         self.assertIn("[title]", script)
+        self.assertIn("row.querySelectorAll", script)
+        self.assertIn("\\bsent\\b", script)
         self.assertEqual(driver.execute_script.call_args.args[1], "Respostas.zip")
 
     def test_document_send_waits_for_matching_zip_message_to_be_marked_sent(self):
         driver = Mock()
-        archive_path = Path("Respostas.zip")
         old_message = {
             "id": "old",
             "hasDocument": True,
@@ -1356,27 +1504,29 @@ class WhatsAppDeliveryTests(unittest.TestCase):
                         return True
                 raise AssertionError("The document was not confirmed as sent.")
 
-        with (
-            patch(
-                "whatsapp._media_dialog",
-                side_effect=[Mock(), False, False],
-            ),
-            patch(
-                "whatsapp._document_message_states",
-                side_effect=[
-                    [old_message, other_new_message, pending_message],
-                    [old_message, other_new_message, sent_message],
-                ],
-            ),
-            patch("whatsapp.WebDriverWait", ImmediateWait),
-        ):
-            _wait_for_document_sent(driver, archive_path, {"old"})
+        with tempfile.TemporaryDirectory() as directory:
+            archive_path = Path(directory) / "Respostas.zip"
+            archive_path.touch()
+            with (
+                patch(
+                    "whatsapp._media_dialog",
+                    side_effect=[Mock(), False, False],
+                ),
+                patch(
+                    "whatsapp._document_message_states",
+                    side_effect=[
+                        [old_message, other_new_message, pending_message],
+                        [old_message, other_new_message, sent_message],
+                    ],
+                ),
+                patch("whatsapp.WebDriverWait", ImmediateWait),
+            ):
+                _wait_for_document_sent(driver, archive_path, {"old"})
 
         self.assertEqual(wait_timeouts, [300])
 
     def test_document_send_timeout_is_not_treated_as_success(self):
         driver = Mock()
-        archive_path = Path("Respostas.zip")
 
         class ImmediateWait:
             def __init__(self, _driver, _timeout):
@@ -1387,24 +1537,34 @@ class WhatsAppDeliveryTests(unittest.TestCase):
                     return True
                 raise TimeoutException()
 
-        with (
-            patch("whatsapp._media_dialog", return_value=False),
-            patch(
-                "whatsapp._document_message_states",
-                return_value=[
-                    {
-                        "id": "new",
-                        "hasDocument": True,
-                        "sent": False,
-                    }
-                ],
-            ),
-            patch("whatsapp.WebDriverWait", ImmediateWait),
-        ):
-            with self.assertRaisesRegex(
-                RuntimeError, "não confirmou o envio"
+        with tempfile.TemporaryDirectory() as directory:
+            archive_path = Path(directory) / "Respostas.zip"
+            archive_path.touch()
+            with (
+                patch("whatsapp._media_dialog", return_value=False),
+                patch(
+                    "whatsapp._document_message_states",
+                    return_value=[
+                        {
+                            "id": "new",
+                            "hasDocument": True,
+                            "sent": False,
+                        }
+                    ],
+                ),
+                patch("whatsapp.WebDriverWait", ImmediateWait),
             ):
-                _wait_for_document_sent(driver, archive_path, set())
+                with self.assertRaisesRegex(
+                    RuntimeError, "não confirmou o envio"
+                ):
+                    _wait_for_document_sent(driver, archive_path, set())
+
+    def test_document_send_timeout_scales_with_archive_size(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive_path = Path(directory) / "Respostas.zip"
+            archive_path.write_bytes(b"x" * (2 * 1024 * 1024))
+
+            self.assertEqual(_document_send_timeout(archive_path), 308)
 
     def test_legacy_delivery_state_retries_unconfirmed_archive(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2543,6 +2703,7 @@ class SalesforceDownloadTests(unittest.TestCase):
         )
         script = driver.execute_script.call_args_list[0].args[0]
         self.assertIn('[role="tab"][aria-selected="true"]', script)
+        self.assertIn("ordem de servi[cç]o", script)
         self.assertIn("service appointment", script)
         self.assertIn("return [activeTab, closeButton]", script)
 
@@ -2597,6 +2758,7 @@ class SalesforceDownloadTests(unittest.TestCase):
                 ),
                 patch("salesforce._abrir_compromisso_servico"),
                 patch("salesforce._ler_motivo", return_value=""),
+                patch("salesforce._aguardar_status_wfm", return_value="Incompleto"),
                 patch(
                     "salesforce._fechar_aba_registro_ativa",
                     return_value=True,
@@ -2668,7 +2830,87 @@ class SalesforceDownloadTests(unittest.TestCase):
             driver.get.assert_not_called()
             close_record_tab.assert_called_once_with(driver)
 
-    def test_reads_wfm_status_from_service_appointment(self):
+    def test_prefers_related_service_appointment_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            driver = Mock()
+            driver.current_url = (
+                "https://example.lightning.force.com/lightning/r/WorkOrder/123/view"
+            )
+            with (
+                patch("salesforce.WebDriverWait", return_value=Mock()),
+                patch("salesforce._buscar_ordem"),
+                patch("salesforce._abrir_aba_relacionados"),
+                patch(
+                    "salesforce._compromissos_relacionados",
+                    return_value=[
+                        "https://example.lightning.force.com/lightning/r/"
+                        "08pRo000000000001/view"
+                    ],
+                ),
+                patch(
+                    "salesforce._status_compromisso_relacionado",
+                    return_value="Cancelado",
+                ) as read_related_status,
+                patch("salesforce._abrir_compromisso_servico"),
+                patch("salesforce._ler_motivo", return_value=""),
+                patch(
+                    "salesforce._aguardar_status_wfm",
+                ) as read_status,
+                patch("salesforce._fechar_aba_registro_ativa", return_value=True),
+                patch(
+                    "salesforce._baixar_arquivos_relacionados",
+                    return_value=["123_foto.jpg"],
+                ),
+            ):
+                result = _processar_nota(driver, Path(directory), "123")
+
+        self.assertEqual(result.status_wfm, "Cancelado")
+        read_related_status.assert_called_once_with(
+            driver,
+            "https://example.lightning.force.com/lightning/r/"
+            "08pRo000000000001/view",
+        )
+        read_status.assert_not_called()
+
+    def test_falls_back_to_service_appointment_status_when_related_card_is_empty(self):
+        with tempfile.TemporaryDirectory() as directory:
+            driver = Mock()
+            driver.current_url = (
+                "https://example.lightning.force.com/lightning/r/WorkOrder/123/view"
+            )
+            with (
+                patch("salesforce.WebDriverWait", return_value=Mock()),
+                patch("salesforce._buscar_ordem"),
+                patch("salesforce._abrir_aba_relacionados"),
+                patch(
+                    "salesforce._compromissos_relacionados",
+                    return_value=[
+                        "https://example.lightning.force.com/lightning/r/"
+                        "08pRo000000000001/view"
+                    ],
+                ),
+                patch(
+                    "salesforce._status_compromisso_relacionado",
+                    return_value="",
+                ),
+                patch("salesforce._abrir_compromisso_servico"),
+                patch("salesforce._ler_motivo", return_value=""),
+                patch(
+                    "salesforce._aguardar_status_wfm",
+                    return_value="Incompleto",
+                ) as read_status,
+                patch("salesforce._fechar_aba_registro_ativa", return_value=True),
+                patch(
+                    "salesforce._baixar_arquivos_relacionados",
+                    return_value=["123_foto.jpg"],
+                ),
+            ):
+                result = _processar_nota(driver, Path(directory), "123")
+
+        self.assertEqual(result.status_wfm, "Incompleto")
+        read_status.assert_called_once_with(driver)
+
+    def test_refreshes_wfm_status_without_redownloading_completed_files(self):
         with tempfile.TemporaryDirectory() as directory:
             driver = Mock()
             driver.current_url = (
@@ -2686,21 +2928,60 @@ class SalesforceDownloadTests(unittest.TestCase):
                     ],
                 ),
                 patch("salesforce._abrir_compromisso_servico"),
-                patch("salesforce._ler_motivo", return_value=""),
+                patch("salesforce._ler_status_wfm", return_value="Incompleto"),
                 patch(
-                    "salesforce._ler_status_wfm",
-                    return_value="Incompleto",
-                ) as read_status,
-                patch("salesforce._fechar_aba_registro_ativa", return_value=True),
-                patch(
-                    "salesforce._baixar_arquivos_relacionados",
-                    return_value=["123_foto.jpg"],
+                    "salesforce._fechar_aba_registro_ativa",
+                    return_value=True,
                 ),
+                patch(
+                    "salesforce._baixar_arquivos_relacionados"
+                ) as download_files,
             ):
-                result = _processar_nota(driver, Path(directory), "123")
+                result = _processar_nota(
+                    driver,
+                    Path(directory),
+                    "123",
+                    status_only_status="Concluída",
+                )
 
+        self.assertEqual(result.status, "Concluída")
         self.assertEqual(result.status_wfm, "Incompleto")
-        read_status.assert_called_once_with(driver)
+        self.assertEqual(result.arquivos, [])
+        download_files.assert_not_called()
+        driver.execute_cdp_cmd.assert_not_called()
+
+    def test_reports_missing_wfm_status_without_changing_download_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            driver = Mock()
+            driver.current_url = (
+                "https://example.lightning.force.com/lightning/r/WorkOrder/123/view"
+            )
+            with (
+                patch("salesforce.WebDriverWait", return_value=Mock()),
+                patch("salesforce._buscar_ordem"),
+                patch("salesforce._abrir_aba_relacionados"),
+                patch(
+                    "salesforce._compromissos_relacionados",
+                    return_value=[
+                        "https://example.lightning.force.com/lightning/r/"
+                        "08pRo000000000001/view"
+                    ],
+                ),
+                patch("salesforce._abrir_compromisso_servico"),
+                patch("salesforce._aguardar_status_wfm", return_value=""),
+                patch("salesforce._fechar_aba_registro_ativa", return_value=True),
+                patch("salesforce._baixar_arquivos_relacionados") as download_files,
+            ):
+                result = _processar_nota(
+                    driver,
+                    Path(directory),
+                    "123",
+                    status_only_status="Sem imagens",
+                )
+
+        self.assertEqual(result.status, "Sem imagens")
+        self.assertIn("Não foi possível ler o campo Status", result.erro)
+        download_files.assert_not_called()
 
     def test_empty_file_modal_returns_no_images_without_clicking_download(self):
         close_button = Mock()

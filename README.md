@@ -147,12 +147,13 @@ Para consultar mais notas, aumente o limite explicitamente:
 python automacao.py --consultar-salesforce --limite 10
 ```
 
-O limite conta somente notas ainda não concluídas. Notas novas são priorizadas;
-notas com status `Concluída` ou `Sem imagens` são ignoradas, enquanto notas
-antigas pendentes, com erro ou parciais podem ser tentadas novamente. Cada
-resultado é salvo no relatório assim que a nota termina, permitindo retomar a
-fila sem reprocessar as notas já concluídas. Se não houver notas para processar,
-o Chrome não será aberto.
+O limite conta notas que precisam ser processadas ou atualizadas. Notas novas e
+pendentes são priorizadas; notas `Concluída` ou `Sem imagens` sem `status_wfm`
+são reconsultadas somente para ler o status, sem baixar arquivos novamente.
+Notas concluídas com status preenchido são ignoradas, enquanto notas antigas
+com erro ou parciais podem ser tentadas novamente. Cada resultado é salvo no
+relatório assim que a nota termina, permitindo retomar a fila. Se não houver
+notas para processar ou atualizar, o Chrome não será aberto.
 Se a janela do Chrome ou a sessão Selenium for encerrada durante a fila, a
 automação salva o erro da nota atual e interrompe as consultas restantes em vez
 de continuar tentando com uma sessão inválida.
@@ -198,6 +199,10 @@ Também é possível consultar o Salesforce e enviar no mesmo comando:
 python automacao.py --consultar-salesforce --limite 100 --enviar-whatsapp
 ```
 
+No comando combinado, a fila Salesforce termina e os downloads são aguardados
+antes de iniciar o WhatsApp. O ZIP é enviado depois das mensagens individuais
+com imagens.
+
 Use `--grupo-whatsapp "Nome exato do grupo"` para escolher outro grupo ou
 `--perfil-whatsapp "C:\caminho\perfil"` para informar outro perfil. O arquivo
 `Respostas.zip` é criado ao lado da pasta `Respostas`, evitando incluí-lo dentro
@@ -205,10 +210,13 @@ de si mesmo. Um registro local fora da pasta guarda os envios confirmados:
 conteúdo idêntico já enviado não é publicado novamente; notas ou arquivos
 alterados podem ser enviados novamente. Para o ZIP, o envio só é confirmado
 quando uma nova mensagem com o nome do arquivo aparece no grupo e tem um
-indicador acessível de envio concluído. A automação aguarda até cinco minutos;
-se não conseguir confirmar, informa as mensagens observadas, não marca o ZIP
-como enviado e encerra o navegador. Estados antigos sem essa confirmação serão
-tratados como não verificados e o ZIP será enviado novamente uma vez. As notas
+indicador acessível de envio concluído. A automação aguarda pelo menos cinco
+minutos e estende o prazo conforme o tamanho do arquivo, usando uma estimativa
+conservadora de 256 KiB/s, até o limite de uma hora. A confirmação considera
+indicadores acessíveis na mensagem e na linha que a contém. Se não conseguir
+confirmar, informa as mensagens observadas, não marca o ZIP como enviado e
+encerra o navegador. Estados antigos sem essa confirmação serão tratados como
+não verificados e o ZIP será enviado novamente uma vez. As notas
 também aguardam até cinco minutos por um novo balão com imagem, legenda e
 confirmação de envio antes de serem marcadas como enviadas; esse intervalo
 impede que o envio da próxima nota comece enquanto a anterior ainda está sendo
@@ -236,7 +244,7 @@ testes automatizados cobrem a estabilização da busca, a navegação para
 Compromissos relacionados, ZIP, modal e download direto. Valide primeiro com
 `--limite 1`.
 
-## Estado da validação e pendências (25-11-2026)
+## Estado da validação e pendências (29-11-2026)
 
 ### Verificado nesta versão
 
@@ -252,7 +260,7 @@ Compromissos relacionados, ZIP, modal e download direto. Valide primeiro com
   conteúdo do pacote inclui os quatro módulos Python necessários. A compilação
   em si passou; ainda não foi validada a instalação e execução em outro
   computador.
-- A suíte tem 108 testes. Nesta execução, 107 passaram e um falhou porque o
+- A suíte tem 117 testes. Nesta execução, 116 passaram e um falhou porque o
   teste espera o grupo WhatsApp antigo `Pendências Geoex - Metropolitana`,
   enquanto a configuração atual usa `GRUPO DE PENDENCIAS - GEOEX - SALVADOR`.
   É preciso decidir qual nome é o desejado e alinhar teste e configuração.
@@ -265,8 +273,20 @@ Compromissos relacionados, ZIP, modal e download direto. Valide primeiro com
   Compromisso de Serviço exibidos no log, os arquivos destinados a cada nota e
   seus hashes. Nomes de arquivo diferentes, sozinhos, não provam que as imagens
   tenham conteúdos diferentes.
-- Conferir em uma execução real os valores `status_wfm` e `comparacao_status`
-  no relatório e validar a legenda e o destino antes de autorizar o WhatsApp.
+- O relatório local tem 497 notas concluídas com arquivos baixados, mas sem
+  `status_wfm`. A leitura agora tenta primeiro o campo Status do Compromisso
+  específico no cartão “Compromissos de serviços” da aba Relacionado da Ordem
+  de Trabalho e usa a página do Compromisso como fallback. Confirmar em uma nova
+  execução Salesforce se `status_wfm` e `comparacao_status` são preenchidos.
+  Com `--consultar-salesforce`, essas linhas serão atualizadas em modo somente
+  status, sem repetir os downloads.
+- Logs recentes confirmaram falha ao fechar a guia da Ordem de Serviço porque
+  o nome localizado não era reconhecido pelo seletor; o fechamento agora aceita
+  “Ordem de Serviço”. A espera pelos resultados da busca também passou de 12
+  para 20 segundos. Validar ambos na próxima execução real.
+- Confirmar em uma execução real que o WhatsApp reconhece a confirmação do ZIP
+  grande e grava o estado de envio; validar a legenda e o destino antes de
+  autorizar o WhatsApp.
 - Instalar e iniciar o executável em outra máquina ou em outro perfil Windows,
   sem Python instalado. Verificar a criação/atualização da instalação e do
   atalho, o acesso à pasta Documentos (inclusive redirecionada pelo OneDrive),

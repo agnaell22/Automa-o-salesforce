@@ -371,12 +371,20 @@ def select_notes_to_process(
     existing_rows: dict[str, dict[str, str]],
     limit: int,
 ) -> list[str]:
-    successful_notes = {
+    notes_to_process = [
         note
-        for note, row in existing_rows.items()
-        if row.get("status") in SUCCESSFUL_SALESFORCE_STATUSES
-    }
-    return [note for note in notes if note not in successful_notes][:limit]
+        for note in notes
+        if existing_rows.get(note, {}).get("status")
+        not in SUCCESSFUL_SALESFORCE_STATUSES
+    ]
+    notes_to_refresh_status = [
+        note
+        for note in notes
+        if existing_rows.get(note, {}).get("status")
+        in SUCCESSFUL_SALESFORCE_STATUSES
+        and not (existing_rows.get(note, {}).get("status_wfm") or "").strip()
+    ]
+    return [*notes_to_process, *notes_to_refresh_status][:limit]
 
 
 def _progress_snapshot(
@@ -510,6 +518,13 @@ def main(
                 existing_rows,
                 args.limite,
             )
+            status_only_notes = {
+                note: existing_rows[note]["status"]
+                for note in notes_to_process
+                if existing_rows.get(note, {}).get("status")
+                in SUCCESSFUL_SALESFORCE_STATUSES
+                and not (existing_rows.get(note, {}).get("status_wfm") or "").strip()
+            }
             from salesforce import ResultadoNota, consultar_notas
 
             result_updates: dict[str, dict[str, str]] = {}
@@ -518,17 +533,22 @@ def main(
                 row = existing_rows[resultado.nota].copy()
                 row.update(
                     {
-                        "status": resultado.status,
                         "status_wfm": resultado.status_wfm,
                         "comparacao_status": comparar_status(
                             row.get("status_usuario", ""),
                             resultado.status_wfm,
                         ),
-                        "motivo_nao_conclusao": resultado.motivo,
-                        "arquivos_baixados": ", ".join(resultado.arquivos),
                         "erro": resultado.erro,
                     }
                 )
+                if resultado.nota not in status_only_notes:
+                    row.update(
+                        {
+                            "status": resultado.status,
+                            "motivo_nao_conclusao": resultado.motivo,
+                            "arquivos_baixados": ", ".join(resultado.arquivos),
+                        }
+                    )
                 result_updates[resultado.nota] = row
                 write_report(report_path, notes, result_updates)
                 if progress_fn is not None:
@@ -550,12 +570,14 @@ def main(
                     args.perfil_chrome,
                     on_result=save_result,
                     output_fn=output_fn,
+                    status_only_notes=status_only_notes,
                 )
             else:
                 resultados = []
             skipped_success_count = sum(
                 existing_rows.get(note, {}).get("status")
                 in SUCCESSFUL_SALESFORCE_STATUSES
+                and note not in status_only_notes
                 for note in notes
             )
             if progress_fn is not None and not args.enviar_whatsapp:

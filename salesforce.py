@@ -24,7 +24,8 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 LOGIN_TIMEOUT_SECONDS = 300
 PAGE_TIMEOUT_SECONDS = 30
-SEARCH_RESULTS_TIMEOUT_SECONDS = 12
+STATUS_FIELD_TIMEOUT_SECONDS = 5
+SEARCH_RESULTS_TIMEOUT_SECONDS = 20
 DOWNLOAD_TIMEOUT_SECONDS = 60
 SEARCH_FIELD_STABLE_POLLS = 3
 PHOTO_EXTENSION = re.compile(r"\.(?:jpe?g|png|gif|webp|heic|bmp)$", re.IGNORECASE)
@@ -741,6 +742,120 @@ def _compromissos_relacionados(
         ) from error
 
 
+def _status_compromisso_relacionado(
+    driver: webdriver.Chrome,
+    appointment_url: str,
+) -> str:
+    appointment_id_match = re.search(
+        r"/lightning/r/(?:ServiceAppointment/)?(08p[^/?]+)(?:/|$)",
+        appointment_url,
+    )
+    if not appointment_id_match:
+        return ""
+    related_card_text = driver.execute_script(
+        """
+        function visible(element) {
+            const rect = element.getBoundingClientRect();
+            const style = getComputedStyle(element);
+            return element.isConnected &&
+                rect.width > 0 && rect.height > 0 &&
+                style.visibility !== 'hidden' &&
+                style.display !== 'none' && style.opacity !== '0';
+        }
+
+        function elementsIn(root, selector, result = []) {
+            result.push(...root.querySelectorAll(selector));
+            for (const element of root.querySelectorAll('*')) {
+                if (element.shadowRoot) {
+                    elementsIn(element.shadowRoot, selector, result);
+                }
+            }
+            return result;
+        }
+
+        function parentInComposedTree(element) {
+            return element.parentElement ||
+                (element.getRootNode() && element.getRootNode().host) ||
+                null;
+        }
+
+        function appointmentLinksIn(element, appointmentId) {
+            return elementsIn(element, 'a').filter(anchor => {
+                const href = anchor.href || anchor.getAttribute('href') || '';
+                return (!appointmentId || href.includes(appointmentId)) &&
+                    /\\/lightning\\/r\\/(?:ServiceAppointment\\/)?08p[^/]+/i
+                        .test(href);
+            });
+        }
+
+        function uniqueAppointmentIdsIn(element) {
+            return new Set(
+                appointmentLinksIn(element).map(anchor => {
+                    const href = anchor.href || anchor.getAttribute('href') || '';
+                    const match = href.match(
+                        /\\/lightning\\/r\\/(?:ServiceAppointment\\/)?(08p[^/]+)/i
+                    );
+                    return match && match[1];
+                }).filter(Boolean)
+            );
+        }
+
+        const cards = elementsIn(document, 'article, lightning-card')
+            .filter(card =>
+                visible(card) &&
+                (card.innerText || card.textContent || '')
+                    .replace(/\\s+/g, ' ').toLowerCase()
+                    .includes('compromissos de serviços')
+            );
+        for (const card of cards) {
+            const link = appointmentLinksIn(
+                card,
+                arguments[0]
+            )[0];
+            if (!link) continue;
+
+            for (
+                let entry = link;
+                entry && entry !== card;
+                entry = parentInComposedTree(entry)
+            ) {
+                if (appointmentLinksIn(entry, arguments[0]).length !== 1) {
+                    continue;
+                }
+                const text = entry.innerText || entry.textContent || '';
+                if (/^\\s*Status\\s*:/im.test(text)) {
+                    return text;
+                }
+            }
+
+            const cardAppointmentIds = uniqueAppointmentIdsIn(card);
+            if (
+                cardAppointmentIds.size === 1 &&
+                cardAppointmentIds.has(arguments[0])
+            ) {
+                return card.innerText || card.textContent || '';
+            }
+        }
+        return '';
+        """,
+        appointment_id_match.group(1),
+    )
+    if not isinstance(related_card_text, str):
+        return ""
+
+    lines = [line.strip() for line in related_card_text.splitlines() if line.strip()]
+    for index, line in enumerate(lines):
+        match = re.match(r"^Status\s*:\s*(.*)$", line, re.IGNORECASE)
+        if not match:
+            continue
+        value = match.group(1).strip()
+        if value:
+            return value
+        if index + 1 < len(lines):
+            return lines[index + 1]
+    return ""
+
+
 def _abrir_compromisso_servico(
     driver: webdriver.Chrome,
     wait: WebDriverWait,
@@ -826,6 +941,68 @@ def _ler_valor_campo(driver: webdriver.Chrome, label: str) -> str:
                 return " ".join(values)
         except (StaleElementReferenceException, WebDriverException):
             continue
+
+    try:
+        shadow_value = driver.execute_script(
+            """
+            const normalize = (value) => String(value || '')
+                .replace(/\\s+/g, ' ')
+                .trim()
+                .toLocaleLowerCase();
+            const target = normalize(arguments[0]);
+            const roots = [document];
+            while (roots.length) {
+                const root = roots.pop();
+                for (const element of root.querySelectorAll('*')) {
+                    if (element.shadowRoot) roots.push(element.shadowRoot);
+                    const label = element.getAttribute('data-label') ||
+                        element.getAttribute('aria-label') ||
+                        element.innerText ||
+                        element.textContent;
+                    if (normalize(label) !== target) continue;
+
+                    let container = element;
+                    for (let depth = 0; container && depth < 5; depth++) {
+                        const controls = [
+                            ...container.querySelectorAll(
+                                '.slds-form-element__control'
+                            )
+                        ];
+                        for (const control of controls) {
+                            const value = (control.innerText || control.textContent || '')
+                                .split(/\\n+/)
+                                .map((line) => line.trim())
+                                .filter((line) =>
+                                    line &&
+                                    normalize(line) !== target &&
+                                    !/^(editar|mostrar ações|exibir tudo)\\b/i.test(line)
+                                )
+                                .join(' ');
+                            if (value) return value;
+                        }
+
+                        const value = (container.innerText || container.textContent || '')
+                            .split(/\\n+/)
+                            .map((line) => line.trim())
+                            .filter((line) =>
+                                line &&
+                                normalize(line) !== target &&
+                                !/^(editar|mostrar ações|exibir tudo)\\b/i.test(line)
+                            )
+                            .join(' ');
+                        if (value) return value;
+                        container = container.parentElement;
+                    }
+                }
+            }
+            return '';
+            """,
+            label,
+        )
+    except (TypeError, WebDriverException):
+        return ""
+    if isinstance(shadow_value, str) and shadow_value.strip():
+        return shadow_value.strip()
     return ""
 
 
@@ -859,6 +1036,19 @@ def _ler_status_wfm(driver: webdriver.Chrome) -> str:
         if value:
             values.append(value)
     return " | ".join(dict.fromkeys(values))
+
+
+def _aguardar_status_wfm(driver: webdriver.Chrome) -> str:
+    status = _ler_status_wfm(driver)
+    if status:
+        return status
+    try:
+        WebDriverWait(driver, STATUS_FIELD_TIMEOUT_SECONDS).until(
+            lambda browser: _ler_valor_campo(browser, "Status") or False
+        )
+    except TimeoutException:
+        return ""
+    return _ler_status_wfm(driver)
 
 
 def _click_files_download_button(driver: webdriver.Chrome) -> bool:
@@ -1359,7 +1549,7 @@ def _fechar_modal_arquivos(driver: webdriver.Chrome) -> bool:
 def _fechar_aba_registro_ativa(driver: webdriver.Chrome) -> bool:
     tab, close_button = driver.execute_script(
         """
-            const recordTab = /ordem de trabalho|work order|compromisso de servi[cç]o|service appointment/i;
+            const recordTab = /ordem de trabalho|ordem de servi[cç]o|work order|compromisso de servi[cç]o|service appointment/i;
             const closeTab = /^(fechar|close)(\\s|$)/i;
             const activeTab = [...document.querySelectorAll(
                 '[role="tab"][aria-selected="true"]'
@@ -1427,8 +1617,14 @@ def _processar_nota(
     driver: webdriver.Chrome,
     output_dir: Path,
     nota: str,
+    *,
+    status_only_status: str | None = None,
 ) -> ResultadoNota:
-    result = ResultadoNota(nota=nota)
+    result = ResultadoNota(
+        nota=nota,
+        status=status_only_status or "Pendente",
+    )
+    status_only = status_only_status is not None
     wait = WebDriverWait(driver, PAGE_TIMEOUT_SECONDS)
     stage = "pesquisar a nota"
     work_order_opened = False
@@ -1447,16 +1643,23 @@ def _processar_nota(
         stage = "localizar Compromissos de Serviço relacionados"
         appointments = _compromissos_relacionados(wait, nota)
         if not appointments:
-            result.status = "Sem compromisso"
+            if not status_only:
+                result.status = "Sem compromisso"
+            else:
+                result.erro = (
+                    "Não há Compromissos de Serviço para ler o status WFM."
+                )
             return result
 
         note_dir = output_dir / nota
-        note_dir.mkdir(parents=True, exist_ok=True)
-        driver.execute_cdp_cmd(
-            "Page.setDownloadBehavior",
-            {"behavior": "allow", "downloadPath": str(note_dir.resolve())},
-        )
+        if not status_only:
+            note_dir.mkdir(parents=True, exist_ok=True)
+            driver.execute_cdp_cmd(
+                "Page.setDownloadBehavior",
+                {"behavior": "allow", "downloadPath": str(note_dir.resolve())},
+            )
         appointment_errors: list[str] = []
+        status_read_errors: list[str] = []
         for index, appointment_url in enumerate(appointments):
             try:
                 appointment_id = re.search(
@@ -1476,6 +1679,10 @@ def _processar_nota(
                     )
                     _abrir_aba_relacionados(driver, wait, nota)
 
+                related_status = _status_compromisso_relacionado(
+                    driver,
+                    appointment_url,
+                )
                 stage = "abrir o Compromisso de Serviço relacionado"
                 _abrir_compromisso_servico(
                     driver,
@@ -1483,31 +1690,40 @@ def _processar_nota(
                     nota,
                     appointment_url,
                 )
-                stage = "ler o motivo de impedimento"
-                result.motivo = " | ".join(
-                    dict.fromkeys(
-                        value
-                        for value in (result.motivo, _ler_motivo(driver))
-                        if value
+                if not status_only:
+                    stage = "ler o motivo de impedimento"
+                    result.motivo = " | ".join(
+                        dict.fromkeys(
+                            value
+                            for value in (result.motivo, _ler_motivo(driver))
+                            if value
+                        )
                     )
-                )
                 stage = "ler o status WFM"
-                appointment_status = _ler_status_wfm(driver)
+                appointment_status = related_status or _aguardar_status_wfm(
+                    driver
+                )
                 if not result.status_wfm:
                     result.status_wfm = appointment_status
-                stage = "baixar os arquivos do Compromisso de Serviço"
-                downloaded_files = _baixar_arquivos_relacionados(
-                    driver,
-                    wait,
-                    nota,
-                    note_dir,
-                )
-                result.arquivos.extend(downloaded_files)
-                if downloaded_files:
-                    print(
-                        f"Nota {nota}: arquivos salvos em {note_dir}: "
-                        f"{', '.join(downloaded_files)}"
+                if not appointment_status:
+                    status_read_errors.append(
+                        "Não foi possível ler o campo Status do "
+                        "Compromisso de Serviço."
                     )
+                if not status_only:
+                    stage = "baixar os arquivos do Compromisso de Serviço"
+                    downloaded_files = _baixar_arquivos_relacionados(
+                        driver,
+                        wait,
+                        nota,
+                        note_dir,
+                    )
+                    result.arquivos.extend(downloaded_files)
+                    if downloaded_files:
+                        print(
+                            f"Nota {nota}: arquivos salvos em {note_dir}: "
+                            f"{', '.join(downloaded_files)}"
+                        )
             except (TimeoutError, TimeoutException, RuntimeError) as error:
                 appointment_errors.append(str(error))
             except WebDriverException as error:
@@ -1517,20 +1733,33 @@ def _processar_nota(
                 )
 
         if appointment_errors:
-            result.status = "Parcial" if result.arquivos else "Erro"
+            if not status_only:
+                result.status = "Parcial" if result.arquivos else "Erro"
             result.erro = " | ".join(appointment_errors)
-        else:
+        elif not status_only:
             result.status = "Concluída" if result.arquivos else "Sem imagens"
+        if status_read_errors:
+            result.erro = " | ".join(
+                dict.fromkeys(
+                    filter(
+                        None,
+                        (result.erro, *status_read_errors),
+                    )
+                )
+            )
     except LookupError as error:
-        result.status = "Não encontrada"
+        if not status_only:
+            result.status = "Não encontrada"
         result.erro = str(error)
     except _SearchStaleError:
         raise
     except (TimeoutError, TimeoutException, RuntimeError) as error:
-        result.status = "Erro"
+        if not status_only:
+            result.status = "Erro"
         result.erro = str(error)
     except WebDriverException as error:
-        result.status = "Erro"
+        if not status_only:
+            result.status = "Erro"
         result.erro = (
             f"Falha do navegador ao {stage}: {error.msg.splitlines()[0]}"
         )
@@ -1543,7 +1772,8 @@ def _processar_nota(
                         f"da nota {nota}."
                     )
             except (TimeoutError, TimeoutException, RuntimeError) as error:
-                result.status = "Parcial" if result.arquivos else "Erro"
+                if not status_only:
+                    result.status = "Parcial" if result.arquivos else "Erro"
                 result.erro = " | ".join(
                     filter(
                         None,
@@ -1554,7 +1784,8 @@ def _processar_nota(
                     )
                 )
             except WebDriverException as error:
-                result.status = "Parcial" if result.arquivos else "Erro"
+                if not status_only:
+                    result.status = "Parcial" if result.arquivos else "Erro"
                 result.erro = " | ".join(
                     filter(
                         None,
@@ -1575,6 +1806,7 @@ def consultar_notas(
     profile_dir: Path | None,
     on_result: Callable[[ResultadoNota], None] | None = None,
     output_fn: Callable[[str], None] = print,
+    status_only_notes: dict[str, str] | None = None,
 ) -> list[ResultadoNota]:
     startup_started = time.monotonic()
     output_fn("Iniciando o Chrome para consultar o Salesforce...")
@@ -1600,7 +1832,16 @@ def consultar_notas(
                 output_fn(f"Iniciando a primeira busca: nota {note}...")
             search_unstable = False
             try:
-                result = _processar_nota(driver, output_dir, note)
+                status_only_status = (status_only_notes or {}).get(note)
+                if status_only_status is None:
+                    result = _processar_nota(driver, output_dir, note)
+                else:
+                    result = _processar_nota(
+                        driver,
+                        output_dir,
+                        note,
+                        status_only_status=status_only_status,
+                    )
             except _SearchStaleError as error:
                 result = ResultadoNota(
                     nota=note,

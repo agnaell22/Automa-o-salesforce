@@ -25,6 +25,8 @@ from selenium.webdriver.support.ui import WebDriverWait
 LOGIN_TIMEOUT_SECONDS = 300
 PAGE_TIMEOUT_SECONDS = 30
 DOCUMENT_SEND_TIMEOUT_SECONDS = 300
+DOCUMENT_SEND_MAX_TIMEOUT_SECONDS = 3600
+DOCUMENT_UPLOAD_MIN_RATE_BYTES_PER_SECOND = 256 * 1024
 MEDIA_SEND_TIMEOUT_SECONDS = 300
 CAPTION_FIELD_TIMEOUT_SECONDS = PAGE_TIMEOUT_SECONDS
 MEDIA_MENU_TIMEOUT_SECONDS = 10
@@ -1113,6 +1115,17 @@ def _send_document(driver: webdriver.Chrome, archive_path: Path) -> None:
         ) from error
 
 
+def _document_send_timeout(archive_path: Path) -> int:
+    size = archive_path.stat().st_size
+    estimated_upload_seconds = (
+        size + DOCUMENT_UPLOAD_MIN_RATE_BYTES_PER_SECOND - 1
+    ) // DOCUMENT_UPLOAD_MIN_RATE_BYTES_PER_SECOND
+    return min(
+        DOCUMENT_SEND_MAX_TIMEOUT_SECONDS,
+        DOCUMENT_SEND_TIMEOUT_SECONDS + estimated_upload_seconds,
+    )
+
+
 def _media_message_states(
     driver: webdriver.Chrome,
 ) -> list[dict[str, str | bool]]:
@@ -1278,11 +1291,17 @@ def _document_message_states(
                 if (!id) {
                     id = 'doc_msg_' + index;
                 }
-                const statusLabels = [
+                const statusElements = [
+                    message,
+                    ...(row ? [row] : []),
                     ...message.querySelectorAll(
                         '[data-icon], [data-testid], [aria-label], [title]'
-                    )
-                ].map((element) => [
+                    ),
+                    ...(row ? [...row.querySelectorAll(
+                        '[data-icon], [data-testid], [aria-label], [title]'
+                    )] : [])
+                ];
+                const statusLabels = statusElements.map((element) => [
                     element.getAttribute('data-icon'),
                     element.getAttribute('data-testid'),
                     element.getAttribute('aria-label'),
@@ -1305,7 +1324,7 @@ def _document_message_states(
                     id: id,
                     hasDocument: messageText.includes(archiveName),
                     sent: statusLabels.some((label) =>
-                        /msg-(?:dbl)?check(?:\\b|-)|msg-ack|double\\s*check|single\\s*check|enviad[oa]s?|entregue|read|lido[as]?|wds-ic-read/.test(label))
+                        /msg-(?:dbl)?check(?:\\b|-)|msg-ack|double\\s*check|single\\s*check|enviad[oa]s?|entregue|read|lido[as]?|wds-ic-read|\\bsent\\b|\\bdelivered\\b/.test(label))
                 };
             });
         """,
@@ -1330,6 +1349,8 @@ def _wait_for_document_sent(
     archive_path: Path,
     previous_message_ids: set[str],
 ) -> None:
+    timeout_seconds = _document_send_timeout(archive_path)
+
     def is_document_sent(browser: webdriver.Chrome) -> bool:
         if _media_dialog(browser):
             return False
@@ -1350,9 +1371,7 @@ def _wait_for_document_sent(
         return False
 
     try:
-        WebDriverWait(driver, DOCUMENT_SEND_TIMEOUT_SECONDS).until(
-            is_document_sent
-        )
+        WebDriverWait(driver, timeout_seconds).until(is_document_sent)
     except TimeoutException as error:
         messages = _document_message_states(driver, archive_path.name)
         new_messages = [
@@ -1366,7 +1385,7 @@ def _wait_for_document_sent(
         ]
         raise RuntimeError(
             f"O WhatsApp Web não confirmou o envio de '{archive_path.name}' "
-            f"em {DOCUMENT_SEND_TIMEOUT_SECONDS} segundos. O ZIP não foi "
+            f"em {timeout_seconds} segundos. O ZIP não foi "
             "marcado como enviado; verifique o grupo e tente novamente. "
             f"Mensagens novas observadas: {new_messages}"
         ) from error
